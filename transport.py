@@ -3,6 +3,7 @@ import ctypes as C
 import ctypes.util
 import os
 import sys
+import time
 
 VID, PID = 0x1B1C, 0x0D05
 
@@ -88,27 +89,93 @@ class LinuxUsb:
         name = ctypes.util.find_library("usb-1.0")
         if not name:
             raise UsbError("Install the USB runtime: sudo apt install libusb-1.0-0")
-        self.lib = C.CDLL(name)
+        try:
+            self.lib = C.CDLL(name)
+        except OSError as exc:
+            raise UsbError("Cannot load libusb-1.0: " + str(exc)) from exc
         self.context = C.c_void_p()
         self.handle = C.c_void_p()
+        self.recovery_attempted = False
         self.lib.libusb_init.argtypes = [C.POINTER(C.c_void_p)]
         self.lib.libusb_exit.argtypes = [C.c_void_p]
+        self.lib.libusb_exit.restype = None
         self.lib.libusb_close.argtypes = [C.c_void_p]
-        self.lib.libusb_open_device_with_vid_pid.argtypes = [C.c_void_p, C.c_ushort, C.c_ushort]
-        self.lib.libusb_open_device_with_vid_pid.restype = C.c_void_p
+        self.lib.libusb_close.restype = None
+        self.lib.libusb_reset_device.argtypes = [C.c_void_p]
+        self.lib.libusb_get_device_list.argtypes = [C.c_void_p, C.POINTER(C.POINTER(C.c_void_p))]
+        self.lib.libusb_get_device_list.restype = C.c_ssize_t
+        self.lib.libusb_free_device_list.argtypes = [C.POINTER(C.c_void_p), C.c_int]
+        self.lib.libusb_free_device_list.restype = None
+        self.lib.libusb_get_device_descriptor.argtypes = [C.c_void_p, C.c_void_p]
+        self.lib.libusb_open.argtypes = [C.c_void_p, C.POINTER(C.c_void_p)]
         self.lib.libusb_control_transfer.argtypes = [C.c_void_p, C.c_ubyte, C.c_ubyte, C.c_ushort, C.c_ushort, C.c_void_p, C.c_ushort, C.c_uint]
         self.lib.libusb_error_name.argtypes = [C.c_int]
         self.lib.libusb_error_name.restype = C.c_char_p
         result = self.lib.libusb_init(C.byref(self.context))
         if result < 0:
             raise UsbError(self.lib.libusb_error_name(result).decode())
-        self.handle = C.c_void_p(self.lib.libusb_open_device_with_vid_pid(self.context, VID, PID))
-        if not self.handle.value:
+        try:
+            self._open_device()
+        except Exception:
             self.close()
-            raise UsbError("Corsair USB control device not available. Connect USB IN and install the included udev rule. WSL also needs USB passthrough.")
+            raise
         self.identifier = "1b1c:0d05"
 
+    def _open_device(self):
+        # The convenience open-by-ID API discards the reason open failed.
+        # Enumerate explicitly so a connected but inaccessible monitor is clear.
+        devices = C.POINTER(C.c_void_p)()
+        count = self.lib.libusb_get_device_list(self.context, C.byref(devices))
+        if count < 0:
+            raise UsbError("Cannot enumerate USB devices: " + self.lib.libusb_error_name(count).decode())
+        errors = []
+        try:
+            for index in range(count):
+                descriptor = (C.c_ubyte * 18)()
+                if self.lib.libusb_get_device_descriptor(devices[index], descriptor) < 0:
+                    continue
+                vendor = int.from_bytes(bytes(descriptor[8:10]), sys.byteorder)
+                product = int.from_bytes(bytes(descriptor[10:12]), sys.byteorder)
+                if (vendor, product) != (VID, PID):
+                    continue
+                result = self.lib.libusb_open(devices[index], C.byref(self.handle))
+                if result == 0:
+                    return
+                errors.append(result)
+        finally:
+            self.lib.libusb_free_device_list(devices, 1)
+        if -3 in errors:  # LIBUSB_ERROR_ACCESS
+            raise UsbError(
+                "The XENEON monitor is connected, but USB access is denied. "
+                "Run bash install-ubuntu.sh --permissions-only from the app folder, "
+                "then click Refresh. Reconnect the USB data cable if needed. "
+                "Run the app as your normal desktop user.")
+        if errors:
+            names = ", ".join(self.lib.libusb_error_name(code).decode() for code in errors)
+            raise UsbError("Cannot open the XENEON USB control device: " + names)
+        raise UsbError(
+            "XENEON USB control device not found (1b1c:0d05). Connect the monitor's "
+            "USB IN port to this PC with a USB data cable, in addition to video. "
+            "WSL also requires USB passthrough.")
+
+    def recover(self):
+        """Recover a stalled control bridge once per connection, never its USB hub."""
+        if self.recovery_attempted or not self.handle.value:
+            return False
+        self.recovery_attempted = True
+        result = self.lib.libusb_reset_device(self.handle)
+        # NOT_FOUND means reset caused re-enumeration; the old handle must close.
+        if result < 0 and result != -5:
+            raise UsbError("Cannot reset the monitor USB connection: " + self.lib.libusb_error_name(result).decode())
+        self.lib.libusb_close(self.handle)
+        self.handle = C.c_void_p()
+        time.sleep(1)
+        self._open_device()
+        return True
+
     def transfer(self, request_type, request, value=0, index=0, data=b"", length=0):
+        if not self.handle.value:
+            raise UsbError("The monitor USB connection was lost. Reconnect its USB data cable and click Refresh.")
         size = length if request_type & 0x80 else len(data)
         buf = (C.c_ubyte * size)()
         if data:

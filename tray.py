@@ -247,7 +247,7 @@ class LinuxTray:
             self.root.after(100, self._poll)
 
     def available(self):
-        return self.connected and self.thread.is_alive()
+        return not self.closed and self.connected and self.thread.is_alive()
 
     def close(self):
         self.closed = True

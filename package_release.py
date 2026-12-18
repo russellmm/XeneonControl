@@ -7,7 +7,7 @@ import zipfile
 root = Path(__file__).resolve().parent
 release = root / "release"
 release.mkdir(exist_ok=True)
-sources = ["xeneon_control.py", "background_refresh.py", "protocol.py", "transport.py", "settings.py", "tray.py", "tray.ico", "test_protocol.py", "test_refresh.py", "test_ui.py", "test_tray.py",
+sources = ["xeneon_control.py", "background_refresh.py", "display_diag.py", "protocol.py", "transport.py", "settings.py", "tray.py", "tray.ico", "test_protocol.py", "test_refresh.py", "test_ui.py", "test_tray.py", "test_transport.py", "test_display_diag.py",
            "README.md", "PROTOCOL.md", "LICENSE", "THIRD-PARTY-NOTICES.md",
            "70-xeneon-control.rules", "install-ubuntu.sh", "launch-ubuntu.sh", "Build-Windows.ps1", "package_release.py"]
 for name in sources:

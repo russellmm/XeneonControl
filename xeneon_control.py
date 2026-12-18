@@ -5,17 +5,50 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import queue
 import sys
 import tempfile
+import threading
 import time
 
 from background_refresh import BackgroundRefresh
-from protocol import Monitor
+from display_diag import (
+    KeepAwake,
+    analyze_connection,
+    inspect_windows_displays,
+    wake_and_redetect_displays,
+)
+from protocol import EmptyReplyError, Monitor, StaleReplyError, watch_input_on_wake
 from settings import SETTINGS, BY_KEY
 from transport import UsbError, open_usb
 
-VERSION = "1.2.2"
+VERSION = "1.2.5"
 MODEL = "CORSAIR XENEON 32UHD144"
+
+INPUT_ALIASES = {
+    "hdmi1": 0x11,
+    "hdmi 1": 0x11,
+    "hdmi2": 0x12,
+    "hdmi 2": 0x12,
+    "dp": 0x0F,
+    "displayport": 0x0F,
+    "usbc": 0x10,
+    "usb-c": 0x10,
+}
+
+
+def resolve_input_value(raw):
+    text = str(raw).strip()
+    lower = text.lower()
+    if lower in INPUT_ALIASES:
+        return INPUT_ALIASES[lower]
+    setting = BY_KEY["input_source"]
+    for code, label in setting.choices.items():
+        if label.lower() == lower:
+            return code
+    value = int(text, 0)
+    setting.validate(value)
+    return value
 
 
 class InstanceLock:
@@ -73,11 +106,21 @@ class DemoMonitor:
 
 def read_all(monitor):
     values, errors = {}, {}
-    for s in SETTINGS:
+    unresponsive_streak = 0
+    for idx, s in enumerate(SETTINGS):
         try:
             values[s.key] = monitor.get(s.code, s.vendor)
+            unresponsive_streak = 0
         except (UsbError, OSError) as exc:
-            errors[s.key] = str(exc)
+            msg = str(exc)
+            errors[s.key] = msg
+            if isinstance(exc, (EmptyReplyError, StaleReplyError)) and not values:
+                unresponsive_streak += 1
+                if unresponsive_streak >= 2:
+                    # Scaler is asleep or ignoring MCCS; fail fast instead of stalling ~20s.
+                    for remaining in SETTINGS[idx + 1:]:
+                        errors[remaining.key] = msg
+                    break
     return values, errors
 
 
@@ -136,19 +179,34 @@ def related_settings(setting):
     return [BY_KEY[key] for key in dependencies.get(setting.key, ())]
 
 
-def read_firmware_version(monitor):
+def read_firmware_version(monitor, values=None):
+    # Do not trust a cached firmware reply when zero settings responded.
+    if values is not None and not values:
+        return None, "Monitor scaler is not responding; skipped firmware read to avoid stale cached data."
     try:
         return monitor.firmware_version(), None
     except (UsbError, OSError) as exc:
         return None, str(exc)
 
 
-def diagnostic(monitor):
+def diagnostic(monitor, demo=False):
     values, errors = read_all(monitor)
-    firmware, firmware_error = read_firmware_version(monitor)
-    return {"firmware_version": firmware, "firmware_error": firmware_error, "application": "Xeneon Control " + VERSION, "model": MODEL,
-            "platform": sys.platform, "transport": "USB 1B1C:0D05",
-            "read_only": True, "values": values, "errors": errors}
+    firmware, firmware_error = read_firmware_version(monitor, values)
+    display_status = {"supported": False, "xeneon_paths": [], "power": {}} if demo else inspect_windows_displays()
+    warnings = analyze_connection(display_status, values, errors)
+    return {
+        "firmware_version": firmware,
+        "firmware_error": firmware_error,
+        "application": "Xeneon Control " + VERSION,
+        "model": MODEL,
+        "platform": sys.platform,
+        "transport": "USB 1B1C:0D05",
+        "read_only": True,
+        "values": values,
+        "errors": errors,
+        "display_status": display_status,
+        "warnings": warnings,
+    }
 
 
 def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
@@ -176,6 +234,15 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
             self.monitor = None
             self.firmware_version, self.firmware_error = None, None
             self.values, self.errors = {}, {}
+            self.display_status = {"supported": False, "xeneon_paths": [], "power": {}}
+            self.warnings = []
+            self.keep_awake = KeepAwake() if (sys.platform == "win32" and not demo) else None
+            self.keep_awake_var = tk.BooleanVar(value=False)
+            self.watch_stop = None
+            self.watch_active = False
+            self.watch_messages = queue.SimpleQueue()
+            self.watch_target_var = tk.StringVar(value=BY_KEY["input_source"].choices[0x11])
+            self.watch_timeout_var = tk.IntVar(value=120)
             self.busy = False
             self.closed = False
             self.future = None
@@ -199,10 +266,23 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
             toolbar.pack(fill="x", padx=26, pady=(0, 18))
             self.refresh_button = self.button(toolbar, "Refresh", self.refresh)
             self.refresh_button.pack(side="left")
+            self.wake_button = None
+            if sys.platform == "win32":
+                self.wake_button = self.button(toolbar, "Wake display", self.wake_display)
+                self.wake_button.pack(side="left", padx=(8, 0))
             self.save_button = self.button(toolbar, "Save picture profile", self.save_profile)
             self.save_button.pack(side="left", padx=(8, 0))
             self.load_button = self.button(toolbar, "Load profile", self.load_profile)
             self.load_button.pack(side="left", padx=8)
+            self.keep_awake_check = None
+            if sys.platform == "win32":
+                self.keep_awake_check = tk.Checkbutton(
+                    toolbar, text="Keep display awake", variable=self.keep_awake_var,
+                    command=self.toggle_keep_awake, bg=bg, fg=muted, selectcolor="#293342",
+                    activebackground=bg, activeforeground=ink, highlightthickness=0, bd=0,
+                    cursor="hand2",
+                )
+                self.keep_awake_check.pack(side="left", padx=(6, 0))
             self.undo_button = self.button(toolbar, "Undo last change", self.undo_change)
             self.undo_button.pack(side="right")
             body = tk.Frame(root, bg=bg)
@@ -280,10 +360,20 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
             def poll():
                 if self.closed:
                     return
+                latest = None
+                try:
+                    while True:
+                        latest = self.watch_messages.get_nowait()
+                except queue.Empty:
+                    pass
+                if latest is not None:
+                    self.status.configure(text=latest, fg=muted)
                 if not self.future.done():
                     root.after(20, poll)
                     return
                 self.busy = False
+                self.watch_active = False
+                self.watch_stop = None
                 try:
                     done(self.future.result())
                 except Exception as exc:
@@ -334,11 +424,203 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
             self.sync_row(setting.key, preserve_draft=True)
 
         def update_toolbar(self):
-            connected = self.monitor is not None
+            connected = self.monitor is not None and bool(self.values)
             self.refresh_button.configure(state="disabled" if self.busy else "normal")
+            if self.wake_button is not None:
+                self.wake_button.configure(state="disabled" if (self.busy or demo) else "normal")
             for button in (self.save_button, self.load_button):
                 button.configure(state="normal" if connected and not self.busy else "disabled")
             self.undo_button.configure(state="normal" if self.undo and not self.busy else "disabled")
+
+        def toggle_keep_awake(self):
+            want = bool(self.keep_awake_var.get())
+            if demo or self.keep_awake is None:
+                self.status.configure(text="Keep display awake is unavailable in demo mode.", fg=muted)
+                return
+            if self.keep_awake.set_enabled(want):
+                msg = ("Keeping display awake while Xeneon Control is open (prevents Windows display sleep)."
+                       if want else "Normal Windows display sleep restored.")
+                self.status.configure(text=msg, fg=accent if want else muted)
+            else:
+                self.keep_awake_var.set(self.keep_awake.enabled)
+                self.status.configure(text="Could not update Windows display keep-awake state.", fg="#ffb39b")
+
+        def wake_display(self):
+            def work():
+                wake = wake_and_redetect_displays()
+                if self.monitor is not None:
+                    self.monitor.close()
+                    self.monitor = None
+                monitor = Monitor(open_usb())
+                try:
+                    values, errors = read_all(monitor)
+                    firmware, firmware_error = read_firmware_version(monitor, values)
+                except BaseException:
+                    monitor.close()
+                    raise
+                display_status = inspect_windows_displays()
+                warnings = analyze_connection(display_status, values, errors)
+                self.monitor = monitor
+                return wake, monitor, values, errors, firmware, firmware_error, display_status, warnings
+            def done(result):
+                wake, self.monitor, self.values, self.errors, self.firmware_version, self.firmware_error, self.display_status, self.warnings = result
+                if not self.values:
+                    self.connection.configure(text="USB connected · monitor not responding", fg="#ffb39b")
+                    detail = self.warnings[0] if self.warnings else next(iter(self.errors.values()), "Monitor still not responding.")
+                    self.status.configure(text=wake.get("message", "") + " " + detail, fg="#ffb39b")
+                    return
+                self.connection.configure(text="CORSAIR XENEON 32UHD144  ·  USB connected", fg=accent)
+                self.status.configure(text=wake.get("message", "Wake sent.") + " Read %d controls." % len(self.values), fg=accent)
+            self.run(work, done, "Sending display wake signal and re-enumerating video outputs…")
+
+        def start_input_watcher(self):
+            if self.busy:
+                return
+            input_setting = BY_KEY["input_source"]
+            label = self.watch_target_var.get()
+            choices = list(input_setting.choices.items())
+            target_value = next((code for code, name in choices if name == label), None)
+            if target_value is None:
+                self.status.configure(text="Select a target input port for the wake watcher.", fg="#ffb39b")
+                return
+            try:
+                timeout = int(self.watch_timeout_var.get())
+                if not 5 <= timeout <= 600:
+                    raise ValueError
+            except (ValueError, tk.TclError):
+                self.status.configure(text="Watcher timeout must be between 5 and 600 seconds.", fg="#ffb39b")
+                return
+
+            stop_event = threading.Event()
+            self.watch_stop = stop_event
+            self.watch_active = True
+            while True:
+                try:
+                    self.watch_messages.get_nowait()
+                except queue.Empty:
+                    break
+
+            def work():
+                if self.monitor is not None:
+                    self.monitor.close()
+                    self.monitor = None
+                if demo:
+                    self.watch_messages.put("Demo watcher: switching to %s…" % label)
+                    if stop_event.wait(0.05):
+                        return {"cancelled": True}, None, {}, {}, None, None, {"supported": False, "xeneon_paths": [], "power": {}}, []
+                    monitor = DemoMonitor()
+                    before = monitor.values["input_source"]
+                    monitor.set(input_setting, target_value)
+                    values, errors = read_all(monitor)
+                    firmware, firmware_error = read_firmware_version(monitor, values)
+                    self.monitor = monitor
+                    result = {
+                        "switched": before != target_value,
+                        "already_set": before == target_value,
+                        "before": before,
+                        "value": target_value,
+                        "verified": True,
+                        "cancelled": False,
+                    }
+                    return result, monitor, values, errors, firmware, firmware_error, {"supported": False, "xeneon_paths": [], "power": {}}, []
+
+                result = watch_input_on_wake(
+                    open_usb,
+                    input_setting,
+                    target_value,
+                    timeout=timeout,
+                    stop_event=stop_event,
+                    on_status=self.watch_messages.put,
+                )
+                if result.get("cancelled"):
+                    return result, None, {}, {}, None, None, inspect_windows_displays(), []
+                monitor = Monitor(open_usb())
+                try:
+                    values, errors = read_all(monitor)
+                    firmware, firmware_error = read_firmware_version(monitor, values)
+                except BaseException:
+                    monitor.close()
+                    raise
+                display_status = inspect_windows_displays()
+                warnings = analyze_connection(display_status, values, errors)
+                self.monitor = monitor
+                return result, monitor, values, errors, firmware, firmware_error, display_status, warnings
+
+            def done(payload):
+                result, monitor, values, errors, firmware, firmware_error, display_status, warnings = payload
+                self.display_status = display_status
+                self.warnings = warnings
+                if result.get("cancelled"):
+                    self.status.configure(text="Power-on input watcher cancelled.", fg=muted)
+                    return
+                self.monitor, self.values, self.errors = monitor, values, errors
+                self.firmware_version, self.firmware_error = firmware, firmware_error
+                if not self.values:
+                    self.connection.configure(text="USB connected · monitor not responding", fg="#ffb39b")
+                    self.status.configure(text="Switched input to %s, but full settings read did not respond yet. Click Refresh." % label, fg="#ffb39b")
+                    return
+                self.connection.configure(text=("DEMO — hardware writes disabled" if demo else "CORSAIR XENEON 32UHD144  ·  USB connected"), fg=accent)
+                if result.get("already_set"):
+                    self.status.configure(text="Monitor is already awake on %s · read %d controls." % (label, len(self.values)), fg=accent)
+                else:
+                    self.status.configure(text="Switched monitor to %s on wake · verified · read %d controls." % (label, len(self.values)), fg=accent)
+
+            self.run(work, done, "Watching for monitor power-on to switch to %s (%ds) — power-cycle the monitor now." % (label, timeout))
+
+        def cancel_input_watcher(self):
+            if self.watch_stop is not None:
+                self.watch_stop.set()
+                self.status.configure(text="Cancelling power-on input watcher…", fg=muted)
+
+        def watcher_card(self):
+            input_setting = BY_KEY["input_source"]
+            frame = tk.Frame(self.rows, bg=panel, padx=16, pady=14)
+            frame.pack(fill="x", pady=(6, 9))
+            top = tk.Frame(frame, bg=panel)
+            top.pack(fill="x")
+            tk.Label(top, text="Power-on input watcher", bg=panel, fg=ink, anchor="w", font=("Segoe UI", 11, "bold")).pack(side="left")
+            badge_text = "Watching…" if self.watch_active else "Ready"
+            badge_color = "#ffb39b" if self.watch_active else accent
+            tk.Label(top, text=badge_text, bg=panel, fg=badge_color).pack(side="right")
+            tk.Label(
+                frame,
+                text="If the monitor is stuck in Amber standby on another port, choose the target input below, click Start watcher, then power-cycle the monitor (off → on). The app switches ports the instant the scaler wakes.",
+                bg=panel, fg=muted, anchor="w", justify="left", wraplength=540,
+            ).pack(fill="x", pady=(6, 10))
+            controls = tk.Frame(frame, bg=panel)
+            controls.pack(fill="x")
+            labels = list(input_setting.choices.values())
+            combo = ttk.Combobox(
+                controls,
+                textvariable=self.watch_target_var,
+                values=labels,
+                state="disabled" if self.busy else "readonly",
+            )
+            combo.pack(side="left", fill="x", expand=True)
+            tk.Label(controls, text="Timeout (s):", bg=panel, fg=muted).pack(side="left", padx=(12, 6))
+            spin = tk.Spinbox(
+                controls,
+                from_=5,
+                to=600,
+                textvariable=self.watch_timeout_var,
+                width=5,
+                bg="#293342",
+                fg=ink,
+                insertbackground=ink,
+                buttonbackground="#293342",
+                relief="flat",
+                font=("Segoe UI", 10),
+                state="disabled" if self.busy else "normal",
+            )
+            spin.pack(side="left")
+            if self.watch_active:
+                action = self.button(controls, "Cancel watcher", self.cancel_input_watcher)
+                action.configure(state="normal")
+            else:
+                action = self.button(controls, "Start watcher", self.start_input_watcher)
+                action.configure(state="disabled" if self.busy else "normal")
+            action.pack(side="right", padx=(12, 0))
+            self.watch_controls = {"combo": combo, "spin": spin, "button": action}
 
         def refresh(self):
             def work():
@@ -348,16 +630,28 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
                 monitor = DemoMonitor() if demo else Monitor(open_usb())
                 try:
                     values, errors = read_all(monitor)
-                    firmware, firmware_error = read_firmware_version(monitor)
+                    firmware, firmware_error = read_firmware_version(monitor, values)
                 except BaseException:
                     monitor.close()
                     raise
+                display_status = {"supported": False, "xeneon_paths": [], "power": {}} if demo else inspect_windows_displays()
+                warnings = analyze_connection(display_status, values, errors)
                 self.monitor = monitor
-                return monitor, values, errors, firmware, firmware_error
+                return monitor, values, errors, firmware, firmware_error, display_status, warnings
             def done(result):
-                self.monitor, self.values, self.errors, self.firmware_version, self.firmware_error = result
+                self.monitor, self.values, self.errors, self.firmware_version, self.firmware_error, self.display_status, self.warnings = result
+                if not self.values:
+                    self.connection.configure(text="USB connected · monitor not responding", fg="#ffb39b")
+                    msg = next(iter(self.errors.values()), "No controls responded. Click Refresh to retry.")
+                    if self.warnings:
+                        msg = msg + " " + self.warnings[0]
+                    self.status.configure(text=msg, fg="#ffb39b")
+                    return
                 self.connection.configure(text=("DEMO — hardware writes disabled" if demo else "CORSAIR XENEON 32UHD144  ·  USB connected"), fg=accent)
-                self.status.configure(text="Read %d controls. Changes apply only when you click Apply.%s" % (len(self.values), " Some controls did not respond." if self.errors else ""), fg=muted)
+                suffix = " Some controls did not respond." if self.errors else ""
+                if self.warnings:
+                    suffix += " See Information tab for connection warnings (%d)." % len(self.warnings)
+                self.status.configure(text="Read %d controls. Changes apply only when you click Apply.%s" % (len(self.values), suffix), fg=muted)
             self.run(work, done, "Reading OSD settings over USB…")
 
         def show(self, category):
@@ -371,9 +665,24 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
             self.rows_by_key = {}
             self.canvas.yview_moveto(0)
             if category == "Information":
-                self.hint.configure(text="Connection details and current settings.")
+                self.hint.configure(text="Connection details, Windows video status, and current settings.")
                 firmware = self.firmware_version or ("Unavailable: " + self.firmware_error if self.firmware_error else "Unavailable — connect and Refresh")
-                details = ("Xeneon Control " + VERSION + "\n\n" + MODEL + "\nFirmware version: " + firmware + "\nUSB device 1B1C:0D05\nNative WinUSB / libusb transport\n\n"
+                video_lines = []
+                if self.display_status.get("supported"):
+                    paths = self.display_status.get("xeneon_paths") or []
+                    if paths:
+                        for p in paths:
+                            state = "active" if p["active"] else "available"
+                            hz = (" @ %g Hz" % p["refresh_hz"]) if p["refresh_hz"] else ""
+                            video_lines.append("Windows video path: %s (%s%s)" % (p["technology"], state, hz))
+                    else:
+                        video_lines.append("Windows video path: none detected")
+                    timeout = (self.display_status.get("power") or {}).get("display_timeout_ac_sec")
+                    if isinstance(timeout, int):
+                        video_lines.append("Windows AC display sleep: %s" % ("Never" if timeout == 0 else "%d min" % max(1, round(timeout / 60))))
+                warn_block = ("\n\nConnection warnings:\n- " + "\n- ".join(self.warnings)) if self.warnings else ""
+                video_block = ("\n" + "\n".join(video_lines)) if video_lines else ""
+                details = ("Xeneon Control " + VERSION + "\n\n" + MODEL + "\nFirmware version: " + firmware + "\nUSB device 1B1C:0D05\nNative WinUSB / libusb transport" + video_block + warn_block + "\n\n"
                            "No Corsair installation, account, network connection,\nstartup entry, or background service.\n\n"
                            "HDR, refresh rate, and resolution are managed by\nyour operating system. The monitor may lock some\ncontrols in HDR or calibrated picture presets.\n\n"
                            "OSD timeout, USB-C lane selection, and factory reset\nare not exposed in this version.\n\n" +
@@ -381,12 +690,18 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
                 tk.Label(self.rows, text=details, justify="left", anchor="nw", bg=panel, fg=ink, padx=18, pady=18, wraplength=540).pack(fill="x")
                 return
             self.hint.configure(text="Picture presets and HDR can lock individual controls. Every change is read back to verify it.")
+            if category == "Input":
+                self.hint.configure(text="Switch inputs immediately when awake, or use the Power-on input watcher to catch and switch the monitor when it wakes from Amber standby.")
             if self.monitor is None and not self.busy:
+                if category == "Input":
+                    self.watcher_card()
                 tk.Label(self.rows, text="Connect the monitor's USB IN port to your PC\nwith a USB data cable, then click Refresh.\n\nOn Ubuntu, install the included udev rule first.", justify="left", bg=panel, fg=ink, padx=20, pady=24, wraplength=520).pack(fill="x")
                 return
             for s in SETTINGS:
                 if s.group == category:
                     self.row(s)
+            if category == "Input":
+                self.watcher_card()
 
         def display_value(self, s, value):
             if s.key == "color_temperature" and value == 4:
@@ -550,6 +865,10 @@ def gui(demo=False, smoke=False, tray_smoke=False, _test_driver=None):
             if self.closed:
                 return
             self.closed = True
+            if self.watch_stop is not None:
+                self.watch_stop.set()
+            if self.keep_awake is not None:
+                self.keep_awake.close()
             self.background.close()
             if self.tray:
                 self.tray.close()
@@ -645,6 +964,10 @@ def main(argv=None):
     parser.add_argument("--smoke-test", action="store_true", help="Render every section with demo data, then exit")
     parser.add_argument("--tray-smoke-test", action="store_true", help="Test native tray hide, restore, and Exit with demo data")
     parser.add_argument("--diagnose", action="store_true", help="Read settings and print a JSON diagnostic")
+    parser.add_argument("--display-status", action="store_true", help="Inspect Windows video paths and power settings (no USB access)")
+    parser.add_argument("--wake-display", action="store_true", help="Send a Windows display wake pulse and force GPU mode re-enumeration")
+    parser.add_argument("--watch-input", metavar="PORT", help="Watch USB across power-cycle and switch to PORT (hdmi1, hdmi2, dp, usbc) as soon as the monitor wakes")
+    parser.add_argument("--watch-timeout", type=int, default=120, help="Seconds to wait for --watch-input (default: 120)")
     parser.add_argument("--list", action="store_true", help="List supported settings and allowed values")
     parser.add_argument("--get", metavar="SETTING", choices=sorted(BY_KEY))
     parser.add_argument("--set", nargs=2, metavar=("SETTING", "VALUE"), help="Write an allowlisted setting, then verify it")
@@ -659,8 +982,37 @@ def main(argv=None):
     if args.list:
         output({s.key: {"label": s.label, "choices": s.choices} if s.choices else {"label": s.label, "minimum": s.minimum, "maximum": s.maximum} for s in SETTINGS})
         return 0
+    if args.display_status:
+        info = inspect_windows_displays()
+        output({"application": "Xeneon Control " + VERSION, "display_status": info, "warnings": analyze_connection(info)})
+        return 0
+    if args.wake_display:
+        result = wake_and_redetect_displays()
+        output(result)
+        return 0 if result.get("ok") else 1
     try:
         with InstanceLock():
+            if args.watch_input is not None:
+                target = resolve_input_value(args.watch_input)
+                if not 5 <= args.watch_timeout <= 600:
+                    raise ValueError("--watch-timeout must be between 5 and 600 seconds")
+                if args.demo:
+                    demo_mon = DemoMonitor()
+                    before = demo_mon.values["input_source"]
+                    demo_mon.set(BY_KEY["input_source"], target)
+                    output({"setting": "input_source", "before": before, "value": target, "switched": before != target, "already_set": before == target, "verified": True, "demo": True})
+                    return 0
+                result = watch_input_on_wake(
+                    open_usb,
+                    BY_KEY["input_source"],
+                    target,
+                    timeout=args.watch_timeout,
+                    on_status=(lambda msg: print(msg, file=sys.stderr, flush=True)) if sys.stderr and not args.output else None,
+                )
+                result["setting"] = "input_source"
+                result["demo"] = False
+                output(result)
+                return 0 if result.get("verified") else 1
             if not (args.diagnose or args.get or args.set):
                 passed = gui(args.demo or args.smoke_test or args.tray_smoke_test, args.smoke_test, args.tray_smoke_test)
                 if args.output and (args.smoke_test or args.tray_smoke_test):
@@ -684,7 +1036,7 @@ def main(argv=None):
                     s = BY_KEY[args.get]
                     output({"setting": s.key, "value": monitor.get(s.code, s.vendor), "demo": args.demo})
                 else:
-                    report = diagnostic(monitor)
+                    report = diagnostic(monitor, demo=args.demo)
                     report["demo"] = args.demo
                     output(report)
                     if not report["values"]:
